@@ -1,8 +1,9 @@
 """Auto-recovery: periodically re-credits cashback for cheques whose webhook was missed.
 
 REGOS retries a webhook only 3 times; if the server is down at that moment the
-cheque never gets cashback. This loop scans the last 24h of card cheques every
-10 minutes and processes any that have no cashback yet. Double-crediting is
+cheque never gets cashback. This loop scans the last 30 minutes of card cheques
+every minute (and the full last 24h every 10th run) and processes any that have
+no cashback yet — so a missed webhook delays cashback by ~1 minute, not 10. Double-crediting is
 prevented twice: by the WalletTransaction uuid dedup in process_cheque_closed,
 and by checking the card's REGOS operation descriptions for the cheque code
 (covers credits made manually or before a DB reset).
@@ -20,8 +21,10 @@ from app.services.regos_sync import process_cheque_closed
 
 logger = logging.getLogger(__name__)
 
-SCAN_INTERVAL = 600  # 10 minutes
-SCAN_WINDOW = 24 * 3600
+SCAN_INTERVAL = 60  # 1 minute (was 10 minutes: cashback came 7-10 min late when webhooks were missed)
+SCAN_WINDOW = 30 * 60  # fast scan: last 30 minutes
+FULL_SCAN_WINDOW = 24 * 3600  # every FULL_SCAN_EVERY-th run: last 24h
+FULL_SCAN_EVERY = 10
 
 
 async def _notify(telegram_id: int, text: str):
@@ -33,9 +36,9 @@ async def _notify(telegram_id: int, text: str):
         logger.error("Recovery: failed to notify user %s: %s", telegram_id, e)
 
 
-async def recover_missed_cheques():
+async def recover_missed_cheques(window: int = SCAN_WINDOW):
     now = int(time.time())
-    cheques = await regos_client.get_recent_cheques(now - SCAN_WINDOW, now)
+    cheques = await regos_client.get_recent_cheques(now - window, now)
 
     candidates = [
         c for c in cheques
@@ -83,9 +86,12 @@ async def recovery_loop():
         logger.warning("Recovery loop disabled: REGOS not configured")
         return
     await asyncio.sleep(60)  # let the app start up first
+    run = 0
     while True:
+        window = FULL_SCAN_WINDOW if run % FULL_SCAN_EVERY == 0 else SCAN_WINDOW
+        run += 1
         try:
-            await recover_missed_cheques()
+            await recover_missed_cheques(window)
         except Exception as e:
             logger.error("Recovery scan failed: %s", e)
         await asyncio.sleep(SCAN_INTERVAL)
