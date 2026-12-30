@@ -1,5 +1,6 @@
 """REGOS <-> bot synchronization: card creation and cashback crediting."""
 
+import asyncio
 import logging
 
 from sqlalchemy import select
@@ -11,6 +12,10 @@ from app.models.wallet_transaction import WalletTransaction
 from app.services.cashback import calculate_cashback, get_cashback_percent
 
 logger = logging.getLogger(__name__)
+
+# The webhook and the recovery scan run in the same process and may handle the same
+# cheque at once; without this lock both pass the duplicate check and credit twice.
+_cheque_lock = asyncio.Lock()
 
 
 async def ensure_regos_card(user: User) -> None:
@@ -59,6 +64,11 @@ async def process_cheque_closed(cheque_uuid: str):
         logger.warning("REGOS not configured, skipping cheque %s", cheque_uuid)
         return None
 
+    async with _cheque_lock:
+        return await _credit_cheque(cheque_uuid)
+
+
+async def _credit_cheque(cheque_uuid: str):
     async with AsyncSessionLocal() as session:
         dup = await session.execute(
             select(WalletTransaction).where(WalletTransaction.regos_document_uuid == cheque_uuid)
